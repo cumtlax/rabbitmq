@@ -10,16 +10,16 @@ import org.springframework.amqp.rabbit.core.RabbitAdmin;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
-/** 只声明本示例需要的 RabbitMQ 拓扑：一个交换机、一条队列、一条绑定。 */
+/** 使用独立队列，避免旧版消费者分走本次实验中的重复消息。 */
 @Configuration
 public class RabbitMqConfig {
 
-    public static final String EXCHANGE = "demo.v15.exchange";
-    public static final String QUEUE = "demo.v15.queue";
-    public static final String ROUTING_KEY = "demo.v15.message";
-    public static final String DEAD_EXCHANGE = "demo.v15.dead.exchange";
-    public static final String DEAD_QUEUE = "demo.v15.dead.queue";
-    public static final String DEAD_ROUTING_KEY = "demo.v15.dead";
+    public static final String EXCHANGE = "demo.v16.exchange";
+    public static final String QUEUE = "demo.v16.queue";
+    public static final String ROUTING_KEY = "demo.v16.message";
+    public static final String DEAD_EXCHANGE = "demo.v16.dead.exchange";
+    public static final String DEAD_QUEUE = "demo.v16.dead.queue";
+    public static final String DEAD_ROUTING_KEY = "demo.v16.dead";
 
     @Bean
     public RabbitAdmin rabbitAdmin(ConnectionFactory connectionFactory) {
