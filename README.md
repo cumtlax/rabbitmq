@@ -1,47 +1,64 @@
-# RabbitMQ v1.3 · 生产者发布确认与消息退回
+# RabbitMQ v1.4 · 消息持久化
 
-为什么一条没有进入任何队列的消息，生产者仍能收到 `ack=true`？运行这个示例，对比 `ok` 和 `unroutable` 的日志。
+把 A 和 B 发到同一个持久化队列。两条消息都获得发布 ACK，如果先重启 RabbitMQ 再消费，还能收到哪一条？
 
-## 运行
+| 消息 | 发送时的 deliveryMode | 直接消费 | 重启同一个 RabbitMQ 容器后再消费 |
+|---|---|---|---|
+| A | PERSISTENT（2） | 收到 A | 收到 A |
+| B | NON_PERSISTENT（1） | 收到 B | 收不到 B |
 
-在项目目录执行 `docker compose up -d`。等 RabbitMQ 启动后，用 JDK 21 在 IDEA 运行 `RabbitMqDemoApplication`，不需要参数。也可以使用 Maven 打包运行。
+本例使用单节点 RabbitMQ 4 的经典队列（classic）。上表假设两条消息都已入队，重启前没有消费者处理它们，重启时保留原节点的数据。
+
+## 在 IDEA 做实验
+
+在项目目录执行 `docker compose up -d`。使用 JDK 21 运行 `RabbitMqDemoApplication`，在“编辑配置 → 程序实参”中切换参数。先在[管理界面](http://localhost:15673)查看 `demo.queue`，确认没有其他消费者。如果队列已有旧消息，数量会叠加，程序不会清空它们。
+
+1. **先看正常收发**。不填参数运行。A 和 B 都能收到并确认。点停止按钮，避免这个消费者拿走下一轮消息。
+2. **只发送**。填入 `--store` 运行一次。两条日志都应显示 `ack=true returned=false`，随后 Java 进程自动退出。管理界面中应有 2 条 Ready、0 条 Unacked。此时不要点击 Get messages。
+3. **重启 RabbitMQ**。在项目终端运行 `docker compose restart rabbitmq`，等服务重新就绪。先别启动 Java，刷新管理界面，此时队列仍在，Ready 变为 1。
+4. **只消费**。将参数替换为 `--consume` 运行。程序不会发送新消息，只收到 A。消费者发出 ACK 后队列变空，程序继续监听，实验结束时点停止。
+
+验证时可以在第 2、3、4 步分别运行下面的命令查看队列。只看 `demo.queue` 这一行。
 
 ```powershell
-mvn -q package
-java -jar target/rabbitmq-demo-1.3.jar
+docker compose exec rabbitmq rabbitmqctl list_queues name type durable messages_ready messages_persistent messages_unacknowledged consumers
 ```
 
-程序每次启动发送 4 条消息，随后保持监听。结束实验时点 IDEA 停止按钮或按 Ctrl+C。启动时保留队列里的旧消息，观察时请只运行一个实例。
+## 命令行运行
 
-## 跟着一条消息读代码
+已安装 JDK 21 和 Maven 时，可在项目目录依次执行。不要与 IDEA 中的消费者同时运行。
 
-1. [RabbitMqConfig](src/main/java/com/example/rabbitmq/RabbitMqConfig.java) 将队列 `demo.queue` 绑定到直连交换机 `demo.exchange`，绑定键为 `demo.message`。
-2. [application.yml](src/main/resources/application.yml) 开启逐条关联发布确认（`publisher-confirm-type: correlated`）、接收退回（`publisher-returns: true`）和要求退回无法路由的消息（`template.mandatory: true`）。
-3. [RabbitMqDemo](src/main/java/com/example/rabbitmq/RabbitMqDemo.java) 的 `run()` 先注册退回回调，再调用 `send()`。每次发送使用独立的 `CorrelationData`，让 Spring 把发布结果和退回信息关联到同一次发送。
-4. `send()` 最多等待 5 秒获取发布确认，再检查 `data.getReturned()`。如果消息无法路由，RabbitMQ 先发退回再发确认，Spring 会在确认完成前把退回信息写入该对象。回调负责打印原消息和原因，判断结果无需等待日志。
-5. 只有送入队列的消息才可能触发 `consume()`。消费者的手动 ACK、NACK、REJECT 都回复给 RabbitMQ。生产者不会从发布确认中获知消费结果，两个线程的日志也可能交错。
+```powershell
+docker compose up -d
+mvn -q package
+java -jar target/rabbitmq-demo-1.4.jar --store
+docker compose restart rabbitmq
+docker compose exec rabbitmq rabbitmqctl await_startup
+java -jar target/rabbitmq-demo-1.4.jar --consume
+```
 
-## 如何读懂日志
+只重启 Java 应用时，RabbitMQ 仍在运行，A 和 B 都可以被消费。实验要重启同一个 RabbitMQ 容器，并保留原数据卷。删除数据卷或换用空数据目录会丢失实验数据。
 
-下表对应默认设置、空队列和本项目的绑定规则。
+## 跟着代码看一条消息
 
-| 消息体 | 路由键 | 发布 ack | returned | 消费者行为 |
-|---|---|---|---|---|
-| ok | demo.message | true | false | 处理成功，ACK |
-| unroutable | wrong.key | true | true | 退回 312 NO_ROUTE，未进入队列 |
-| retry | demo.message | true | false | 首次 NACK 并重新入队，再次投递后 ACK |
-| invalid | demo.message | true | false | REJECT 且不重新入队，当前未配置死信交换机，消息丢弃 |
+1. [RabbitMqConfig](src/main/java/com/example/rabbitmq/RabbitMqConfig.java) 声明持久化直连交换机 `demo.exchange` 和持久化队列 `demo.queue`。二者的绑定键为 `demo.message`。交换机决定路由，队列保存待投递的消息。
+2. [RabbitMqDemo.run](src/main/java/com/example/rabbitmq/RabbitMqDemo.java) 发送两条消息。监听器设置了 `autoStartup = "false"`，只有显式执行 `listeners.start()` 才会接收消息。`--store` 跳过这一步，`--consume` 跳过发送。
+3. `send()` 在消息发出前调用 `setDeliveryMode(mode)`。对于本例中已路由到持久化队列、正在等待消费的 A，RabbitMQ 持久化后才发发布 ACK。B 也能取得发布 ACK，但重启时会被丢弃。现代 RabbitMQ 可能将非持久化消息写入磁盘，判断持久化应看恢复语义。
+4. 生产者沿用 [v1.3 的发布确认与退回](https://github.com/cumtlax/rabbitmq/tree/v1.3)。当前配置下要检查 `ack=true` 且 `returned=false`。超时意味着结果未知，示例停止实验，不自动重发。
+5. 重启后，消费者从 `getReceivedDeliveryMode()` 读取收到的模式。A 在重启前没有投递过，所以第一次收到时可以是 `redelivered=false`。处理完成后，`basicAck(tag, false)` 告诉 RabbitMQ 这次投递已完成，消息可以从队列移除。
 
-本例中 4 次发送有 3 条消息进入队列。`retry` 被投递两次，因此 `consume()` 总共执行 4 次。
+默认启动只发送 A 和 B。消费者仍保留 `retry` 和 `invalid` 两个分支，可以在管理界面向 `demo.exchange` 使用路由键 `demo.message` 手动发布这两段文本，复习重新入队和拒绝。
 
-- `ack=true` 表示 RabbitMQ 已完成这次发布的处理。没有匹配队列时也可以收到这个结果。
-- 默认开启 mandatory 且退回处理正常时，结合 `returned=false` 才能判断至少有一条队列接收了消息。
-- `ack=false` 表示发布未得到肯定确认，可查看原因。等待超时表示结果未知，直接重发可能产生重复消息。本示例只记录结果，不自动重发。
+## 本地实测
 
-## 动手验证
+使用 JDK 21 和独立的 RabbitMQ 4.4.1 容器。发送后 Java 退出，两条消息都收到发布 ACK 且没有退回。重启后、Java 再次启动前，直接查询 Broker，队列与绑定仍存在。
 
-**关闭 mandatory**。停止程序，在 IDEA 的程序实参中填入 `--spring.rabbitmq.template.mandatory=false` 再运行。观察 `unroutable` 的确认变为 `ack=true returned=false`，消费者依然收不到它。实验后移除该参数。
+| 时点 | Ready | 持久化消息数 | Unacked |
+|---|---:|---:|---:|
+| 只发送后 | 2 | 1 | 0 |
+| Broker 重启后 | 1 | 1 | 0 |
+| 消费 A 并确认后 | 0 | 0 | 0 |
 
-**暂停消费者**。在 `channel.basicAck(tag, false)` 处打断点，暂停策略选 Thread。打开 [管理界面](http://localhost:15673) 查看 `demo.queue`。即使消费者还没发 ACK，生产者也能收到发布确认。若从空队列开始，等四次发布完成且管理界面刷新后，通常可见 1 条 Unacked 和 2 条 Ready。停止 Java 进程后，未确认消息会重新入队。重启还会再发 4 条新消息。
+无重启对照中 A、B 都收到并确认。随后再次重启，队列仍为空。这个实验验证了同一容器正常重启时的恢复行为，未模拟磁盘损坏或节点丢失。
 
-更多细节见 [RabbitMQ 发布确认与消费确认](https://www.rabbitmq.com/docs/confirms) 和 [Spring AMQP 发布确认与退回](https://docs.spring.io/spring-amqp/reference/amqp/template.html)。
+进一步阅读 [RabbitMQ 队列与持久化](https://www.rabbitmq.com/docs/queues#durability) 和 [发布确认与消费确认](https://www.rabbitmq.com/docs/confirms)。

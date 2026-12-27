@@ -23,13 +23,13 @@ public class RabbitMqConfig {
         return new RabbitAdmin(connectionFactory);
     }
 
-    /** direct 交换机按 routing key 精确匹配绑定。 */
+    /** 持久化直连交换机，重启后保留路由规则。交换机本身不保存待消费的消息。 */
     @Bean
     public DirectExchange exchange() {
-        return new DirectExchange(EXCHANGE);
+        return new DirectExchange(EXCHANGE, true, false);
     }
 
-    /** durable=true：RabbitMQ 重启后会保留队列定义。 */
+    /** durable 保留队列定义。队列里的每条消息能否恢复，还要看发送时的 deliveryMode。 */
     @Bean
     public Queue queue() {
         return QueueBuilder.durable(QUEUE).build();
