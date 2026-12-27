@@ -1,0 +1,14 @@
+spring:
+  application:
+    name: rabbitmq-demo
+  main:
+    banner-mode: off
+  rabbitmq:
+    host: 127.0.0.1
+    # docker-compose 将本机5673映射到容器内5672。
+    port: 5673
+    username: guest
+    password: guest
+    listener:
+      simple:
+        acknowledge-mode: manual
