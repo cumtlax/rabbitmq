@@ -1,40 +1,66 @@
-# RabbitMQ v1.6 · 幂等消费
+# RabbitMQ v1.7 · TTL 与延迟消息
 
-同一个创建订单请求发送两次，消费者收到两条消息，最终只创建一份订单。项目用 Java 集合模拟订单表，无需数据库。
+张三发布笔记 8888。平台希望 30 分钟后查看它的热度，决定是否扩大推荐。本实验把等待时间缩短到 **5 秒**，用固定的 120 个赞模拟查询结果。为复习幂等消费，同一个评估任务会发布两次。
 
-## 运行
+## 直接运行
 
-先执行 `docker compose up -d`，再用 JDK 21 在 IDEA 运行 `RabbitMqDemoApplication`，无需参数。也可以在项目目录运行以下命令。
+在项目目录执行 `docker compose up -d`，等待 RabbitMQ 就绪。用 JDK 21 在 IDEA 运行 `RabbitMqDemoApplication`，清空程序实参。也可以使用 Maven 打包运行。
 
 ```powershell
 mvn -q package
-java -jar target/rabbitmq-demo-1.6.jar
+java -jar target/rabbitmq-demo-1.7.jar
 ```
 
-请只开一个消费者。程序会持续监听，按 Ctrl+C 或点击 IDEA 停止按钮结束。要分步观察，可以先用 `--store` 只发送，等程序退出后用 `--consume` 只消费。
+先看到两次发布确认。约 5 秒后，两条消息的原因均为 `expired`。第一条触发热度评估，第二条被识别为重复任务。程序保持监听，观察完点停止或按 Ctrl+C。
 
-## 观察订单数
+## 消息经过哪里
 
-打开 [RabbitMqDemo.java](src/main/java/com/example/rabbitmq/RabbitMqDemo.java)。先看 run() 发送的前三条消息，再在 consume() 的 `orders.add(messageId)` 处打断点。
+```text
+生产者发布笔记 8888
+  ↓ note.published
+demo.v17.delay.exchange
+  ↓
+demo.v17.delay.queue        没有消费者，每条消息入队后等待 5000 毫秒
+  ↓ 过期后由 RabbitMQ 重新发布，使用 note.evaluate
+demo.v17.evaluate.exchange
+  ↓
+demo.v17.evaluate.queue     消费者只监听这里
+  ↓
+按任务 ID 去重 → 模拟热度评估 → 手动 ACK
+```
 
-| 发送顺序 | messageId | 消息体 | add 返回值 | 当前订单数 |
-|---|---|---|---|---|
-| 1 | order-1001 | ok | true | 1 |
-| 2 | order-1001 | ok | false | 1 |
-| 3 | order-1002 | ok | true | 2 |
+[配置类](src/main/java/com/example/rabbitmq/RabbitMqConfig.java) 在等待队列上设置三个参数。
 
-这里的业务操作就是把订单 ID 插入集合。同一个 ID 只能插入一次。两次发送都有各自的发布确认，消费者也要用各自的 deliveryTag 回复 ACK。第二次收到 order-1001 时，仍可能看到 redelivered=false，因为生产者独立发布了两次。
+| 参数 | 作用 |
+|---|---|
+| x-message-ttl | 队列里每条消息的有效期，单位为毫秒。队列本身不会在 5 秒后消失 |
+| x-dead-letter-exchange | 指定过期消息的目标交换机 |
+| x-dead-letter-routing-key | 指定转发时的路由键，匹配评估队列的绑定 |
 
-- messageId 由生产者设置。同一次创建订单操作重发时要沿用原 ID。若同一订单还有支付、取消等不同事件，应为不同事件分配独立 ID。
-- deliveryTag 只标识当前通道上的一次投递，用于 ACK。
-- redelivered 标记 RabbitMQ 的重新投递，无法识别所有业务重复。
+[收发代码](src/main/java/com/example/rabbitmq/RabbitMqDemo.java) 在 run() 生成任务 ID，send() 写入消息 ID 和发送时间，consume() 读取 RabbitMQ 添加的 x-first-death-reason。v1.5 中的拒绝和本次的过期都能触发死信转发。本次的过期代表可以开始评估。
 
-另外两条沿用 v1.5 的失败实验。retry 在写入前失败，重新入队一次后被拒绝。invalid 直接被拒绝。缺少业务 ID 的消息也会被拒绝。这些失败都不会创建订单。
+## 分步观察
 
-从空队列开始运行一次，在[管理界面](http://localhost:15673)可以看到主队列 demo.v16.queue 已清空，死信队列 demo.v16.dead.queue 新增两条。重复运行会累积死信。
+先停止其他 v1.7 实例。从空队列开始，在 IDEA 程序实参中填入 `--store` 运行一次。Java 进程发送完就退出。打开[管理界面](http://localhost:15673)，查看两条队列的 Ready 数量。也可以在终端查询。
 
-## 实验边界
+```powershell
+docker compose exec rabbitmq rabbitmqctl list_queues name messages_ready messages_unacknowledged consumers
+```
 
-集合仅在当前 Java 进程中有效，重启后会清空，多实例之间也不共享。RabbitMQ 的消息持久化不会保存 Java 集合。实际项目可以让数据库用唯一约束防止重复创建订单。如果另外维护消费记录，应将记录和业务写入放在同一事务中，提交后再 ACK。
+| 时点 | delay.queue | evaluate.queue |
+|---|---:|---:|
+| 刚发送完 | 2 | 0 |
+| 两条消息都过期，Java 仍未启动 | 0 | 2 |
+| 换成 --consume 运行，消费确认完成 | 0 | 0 |
 
-动手试一试，把第二次发送的 order-1001 改为 order-1003，重新运行。三条消息的正文仍然都是 ok，但订单数会变成 3。
+日志耗时包含消息传输、排队以及等待消费者上线的时间。若等一分钟才启动消费者，耗时就可能超过一分钟。发布确认只覆盖首次发布，不能证明后续死信转发和评估已成功。
+
+## 动手练习
+
+把模拟点赞数改为 80，重新运行，观察推荐结果和去重次数。再思考把监听器改到等待队列后，为什么消息可能在过期前就被取走。
+
+每轮运行生成新的任务 ID，两次发布沿用同一 ID。去重记录仅在当前 Java 进程内有效。示例没有接入真实的笔记数据库或推荐服务。
+
+## 课程进度
+
+[基础收发](https://github.com/cumtlax/rabbitmq/tree/v1.1) → [消费确认](https://github.com/cumtlax/rabbitmq/tree/v1.2) → [发布确认](https://github.com/cumtlax/rabbitmq/tree/v1.3) → [持久化](https://github.com/cumtlax/rabbitmq/tree/v1.4) → [死信与重试](https://github.com/cumtlax/rabbitmq/tree/v1.5) → [幂等消费](https://github.com/cumtlax/rabbitmq/tree/v1.6) → **v1.7 延迟评估**。下一节用粉丝 Feed 分发学习多消费者和 Prefetch。

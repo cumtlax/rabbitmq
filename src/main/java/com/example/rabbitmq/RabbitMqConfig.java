@@ -10,16 +10,17 @@ import org.springframework.amqp.rabbit.core.RabbitAdmin;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
-/** 使用独立队列，避免旧版消费者分走本次实验中的重复消息。 */
+/** 等待队列负责计时，评估队列负责把到期的任务交给消费者。 */
 @Configuration
 public class RabbitMqConfig {
 
-    public static final String EXCHANGE = "demo.v16.exchange";
-    public static final String QUEUE = "demo.v16.queue";
-    public static final String ROUTING_KEY = "demo.v16.message";
-    public static final String DEAD_EXCHANGE = "demo.v16.dead.exchange";
-    public static final String DEAD_QUEUE = "demo.v16.dead.queue";
-    public static final String DEAD_ROUTING_KEY = "demo.v16.dead";
+    public static final int DELAY_MS = 5000;
+    public static final String EXCHANGE = "demo.v17.delay.exchange";
+    public static final String QUEUE = "demo.v17.delay.queue";
+    public static final String ROUTING_KEY = "note.published";
+    public static final String EVAL_EXCHANGE = "demo.v17.evaluate.exchange";
+    public static final String EVAL_QUEUE = "demo.v17.evaluate.queue";
+    public static final String EVAL_ROUTING_KEY = "note.evaluate";
 
     @Bean
     public RabbitAdmin rabbitAdmin(ConnectionFactory connectionFactory) {
@@ -32,18 +33,19 @@ public class RabbitMqConfig {
         return new DirectExchange(EXCHANGE, true, false);
     }
 
-    /** 进入死信的消息会先到这个交换机，再按 dead routing key 进入死信队列。 */
+    /** 等待队列把过期消息转发到这个交换机。 */
     @Bean
-    public DirectExchange deadExchange() {
-        return new DirectExchange(DEAD_EXCHANGE, true, false);
+    public DirectExchange evalExchange() {
+        return new DirectExchange(EVAL_EXCHANGE, true, false);
     }
 
-    /** durable 保留队列定义。队列里的每条消息能否恢复，还要看发送时的 deliveryMode。 */
+    /** 这里没有消费者。每条消息从入队开始计时，5 秒后过期并走死信路由。 */
     @Bean
     public Queue queue() {
         return QueueBuilder.durable(QUEUE)
-                .withArgument("x-dead-letter-exchange", DEAD_EXCHANGE)
-                .withArgument("x-dead-letter-routing-key", DEAD_ROUTING_KEY)
+                .withArgument("x-message-ttl", DELAY_MS)
+                .withArgument("x-dead-letter-exchange", EVAL_EXCHANGE)
+                .withArgument("x-dead-letter-routing-key", EVAL_ROUTING_KEY)
                 .build();
     }
 
@@ -54,12 +56,12 @@ public class RabbitMqConfig {
     }
 
     @Bean
-    public Queue deadQueue() {
-        return QueueBuilder.durable(DEAD_QUEUE).build();
+    public Queue evalQueue() {
+        return QueueBuilder.durable(EVAL_QUEUE).build();
     }
 
     @Bean
-    public Binding deadBinding(Queue deadQueue, DirectExchange deadExchange) {
-        return BindingBuilder.bind(deadQueue).to(deadExchange).with(DEAD_ROUTING_KEY);
+    public Binding evalBinding(Queue evalQueue, DirectExchange evalExchange) {
+        return BindingBuilder.bind(evalQueue).to(evalExchange).with(EVAL_ROUTING_KEY);
     }
 }

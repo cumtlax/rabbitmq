@@ -19,7 +19,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
-/** 演示幂等消费、有限重试和进入死信队列。 */
+/** 笔记发布后延迟评估热度。 */
 @Component
 public class RabbitMqDemo implements ApplicationRunner {
 
@@ -29,8 +29,8 @@ public class RabbitMqDemo implements ApplicationRunner {
     @Autowired
     private RabbitListenerEndpointRegistry listeners;
 
-    // 用集合模拟订单表，插入订单本身就是业务操作。仅在当前进程内有效。
-    private final Set<String> orders = ConcurrentHashMap.newKeySet();
+    // 同一个评估任务在本进程只处理一次，重启后集合清空。
+    private final Set<String> evaluated = ConcurrentHashMap.newKeySet();
 
     @Override
     public void run(ApplicationArguments args) throws Exception {
@@ -50,14 +50,13 @@ public class RabbitMqDemo implements ApplicationRunner {
                     body, returned.getRoutingKey(), returned.getReplyCode(), returned.getReplyText());
         });
 
-        send("order-1001", "ok");
-        // 业务消息 ID 相同，模拟生产者重试或网络重复发送。
-        send("order-1001", "ok");
-        send("order-1002", "ok");
-        send("order-retry-1", "retry");
-        send("order-invalid-1", "invalid");
+        // 模拟同一个笔记发布事件重发，沿用 v1.6 的幂等实验。
+        String taskId = java.util.UUID.randomUUID().toString();
+        send(taskId, "8888");
+        send(taskId, "8888");
+        System.out.printf("任务已发布，等待队列的消息 TTL 为 %d 毫秒%n", RabbitMqConfig.DELAY_MS);
 
-        // --store 时不启动消费者，让消息都留在主队列里，等待 --consume。
+        // --store 退出后，RabbitMQ 仍会独立计时并转发过期消息。
         if (args.containsOption("store")) {
             System.out.println("只发送，不消费。请用 --consume 启动消费者。");
             return;
@@ -70,7 +69,8 @@ public class RabbitMqDemo implements ApplicationRunner {
         CorrelationData data = new CorrelationData();
         System.out.printf("[生产者] 发送 messageId=%s body=%s%n", messageId, body);
         rabbit.convertAndSend(RabbitMqConfig.EXCHANGE, RabbitMqConfig.ROUTING_KEY, body, message -> {
-            // 消息持久化只影响 RabbitMQ 中的消息，Java 内存里的订单不会一起保存。
+            // 记录发送时刻，方便观察从发送到消费的实际耗时。
+            message.getMessageProperties().setHeader("sentAt", System.currentTimeMillis());
             message.getMessageProperties().setDeliveryMode(MessageDeliveryMode.PERSISTENT);
             // 幂等键必须由业务生成并在重试时保持不变，不能使用 deliveryTag。
             message.getMessageProperties().setMessageId(messageId);
@@ -95,49 +95,31 @@ public class RabbitMqDemo implements ApplicationRunner {
         }
     }
 
-    // 先关闭自动监听，只有 run() 执行 listeners.start() 后才开始接收消息。
-    @RabbitListener(queues = RabbitMqConfig.QUEUE, ackMode = "MANUAL", autoStartup = "false")
-    public void consume(String body, Message message, Channel channel) throws IOException {
-        // tag 只在当前通道内标识本次投递。重投时要用新收到的 tag。
-        long tag = message.getMessageProperties().getDeliveryTag();
-        boolean redelivered = Boolean.TRUE.equals(message.getMessageProperties().isRedelivered());
-        String messageId = message.getMessageProperties().getMessageId();
-        System.out.printf("[消费者] 收到 messageId=%s body=%s tag=%d redelivered=%s%n",
-                messageId, body, tag, redelivered);
-
-        if (messageId == null || messageId.isBlank()) {
+    // 只监听评估队列。若监听等待队列，消息可能在 TTL 到期之前就被取走。
+    @RabbitListener(queues = RabbitMqConfig.EVAL_QUEUE, ackMode = "MANUAL", autoStartup = "false")
+    public void consume(String noteId, Message message, Channel channel) throws IOException {
+        var properties = message.getMessageProperties();
+        String id = properties.getMessageId();
+        Long sentAt = properties.getHeader("sentAt");
+        long tag = properties.getDeliveryTag();
+        if (id == null || id.isBlank() || sentAt == null) {
             channel.basicReject(tag, false);
-            System.out.println("[消费者] 缺少业务 ID，拒绝并转入死信队列");
+            System.out.println("缺少任务 ID 或发送时间，拒绝消息");
             return;
         }
 
-        // 模拟写入前失败，不能提前把失败的订单记为成功。
-        if ("retry".equals(body)) {
-            if (!redelivered) {
-                channel.basicNack(tag, false, true);
-                System.out.println("[消费者] 第一次失败，重新入队");
-                return;
-            }
-            channel.basicReject(tag, false);
-            System.out.println("[消费者] 重试仍失败，REJECT，转入死信队列");
-            return;
-        }
-
-        if ("invalid".equals(body)) {
-            channel.basicReject(tag, false);
-            System.out.println("[消费者] 永久无效，REJECT，转入死信队列");
-            return;
-        }
-
-        // 本例每个 ID 只代表一次创建订单。add 原子地判断并插入，重复时返回 false。
-        if (orders.add(messageId)) {
-            System.out.println("[消费者] 创建订单 " + messageId);
+        // x-first-death-reason 由 RabbitMQ 添加，expired 表示消息曾在等待队列中过期。
+        Object reason = properties.getHeader("x-first-death-reason");
+        System.out.printf("[评估队列] 笔记=%s 原因=%s 耗时=%dms%n",
+                noteId, reason, System.currentTimeMillis() - sentAt);
+        if (evaluated.add(id)) {
+            // 用固定点赞数模拟此时查询到的最新数据。
+            int likes = 120;
+            System.out.printf("[热度评估] 笔记=%s 点赞=%d 结果=%s%n",
+                    noteId, likes, likes >= 100 ? "进入推荐池" : "保持普通推荐");
         } else {
-            System.out.println("[消费者] 跳过重复订单 " + messageId);
+            System.out.println("[幂等] 已评估，跳过重复任务 " + id);
         }
-
-        // 两次投递各自需要 ACK，即使第二次没有新增订单。
         channel.basicAck(tag, false);
-        System.out.printf("[消费者] ACK tag=%d 当前订单数=%d%n", tag, orders.size());
     }
 }
