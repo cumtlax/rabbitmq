@@ -1,64 +1,135 @@
-# RabbitMQ v1.4 · 消息持久化
+# RabbitMQ v1.5 · 死信队列与消息重试
 
-把 A 和 B 发到同一个持久化队列。两条消息都获得发布 ACK，如果先重启 RabbitMQ 再消费，还能收到哪一条？
+本版本继续使用一个简单的生产者和消费者，增加死信交换机与死信队列。
 
-| 消息 | 发送时的 deliveryMode | 直接消费 | 重启同一个 RabbitMQ 容器后再消费 |
-|---|---|---|---|
-| A | PERSISTENT（2） | 收到 A | 收到 A |
-| B | NON_PERSISTENT（1） | 收到 B | 收不到 B |
+生产者 -> 主交换机 -> 主队列 -> 消费者
 
-本例使用单节点 RabbitMQ 4 的经典队列（classic）。上表假设两条消息都已入队，重启前没有消费者处理它们，重启时保留原节点的数据。
+消费者处理失败后：
 
-## 在 IDEA 做实验
+- 暂时失败的 retry 第一次使用 NACK 重新入队
+- retry 第二次仍失败，使用 REJECT 进入死信队列
+- 永久无效的 invalid 直接 REJECT，进入死信队列
+- 正常的 ok 使用 ACK，从主队列删除
 
-在项目目录执行 `docker compose up -d`。使用 JDK 21 运行 `RabbitMqDemoApplication`，在“编辑配置 → 程序实参”中切换参数。先在[管理界面](http://localhost:15673)查看 `demo.queue`，确认没有其他消费者。如果队列已有旧消息，数量会叠加，程序不会清空它们。
+## 运行
 
-1. **先看正常收发**。不填参数运行。A 和 B 都能收到并确认。点停止按钮，避免这个消费者拿走下一轮消息。
-2. **只发送**。填入 `--store` 运行一次。两条日志都应显示 `ack=true returned=false`，随后 Java 进程自动退出。管理界面中应有 2 条 Ready、0 条 Unacked。此时不要点击 Get messages。
-3. **重启 RabbitMQ**。在项目终端运行 `docker compose restart rabbitmq`，等服务重新就绪。先别启动 Java，刷新管理界面，此时队列仍在，Ready 变为 1。
-4. **只消费**。将参数替换为 `--consume` 运行。程序不会发送新消息，只收到 A。消费者发出 ACK 后队列变空，程序继续监听，实验结束时点停止。
+    docker compose up -d
+    mvn -q package
+    java -jar target\rabbitmq-demo-1.5.jar --store
 
-验证时可以在第 2、3、4 步分别运行下面的命令查看队列。只看 `demo.queue` 这一行。
+只发送三条消息，不启动消费者。然后执行：
 
-```powershell
-docker compose exec rabbitmq rabbitmqctl list_queues name type durable messages_ready messages_persistent messages_unacknowledged consumers
-```
+    java -jar target\rabbitmq-demo-1.5.jar --consume
 
-## 命令行运行
+本版本使用带 v15 后缀的 RabbitMQ 对象，避免和之前版本创建的队列参数冲突。
 
-已安装 JDK 21 和 Maven 时，可在项目目录依次执行。不要与 IDEA 中的消费者同时运行。
+查看队列：
 
-```powershell
-docker compose up -d
-mvn -q package
-java -jar target/rabbitmq-demo-1.4.jar --store
-docker compose restart rabbitmq
-docker compose exec rabbitmq rabbitmqctl await_startup
-java -jar target/rabbitmq-demo-1.4.jar --consume
-```
+    docker compose exec rabbitmq rabbitmqctl list_queues name messages_ready messages_unacknowledged consumers
 
-只重启 Java 应用时，RabbitMQ 仍在运行，A 和 B 都可以被消费。实验要重启同一个 RabbitMQ 容器，并保留原数据卷。删除数据卷或换用空数据目录会丢失实验数据。
+正常实验结束后应该看到：
 
-## 跟着代码看一条消息
+    demo.v15.queue       0    0    0
+    demo.v15.dead.queue  2    0    0
 
-1. [RabbitMqConfig](src/main/java/com/example/rabbitmq/RabbitMqConfig.java) 声明持久化直连交换机 `demo.exchange` 和持久化队列 `demo.queue`。二者的绑定键为 `demo.message`。交换机决定路由，队列保存待投递的消息。
-2. [RabbitMqDemo.run](src/main/java/com/example/rabbitmq/RabbitMqDemo.java) 发送两条消息。监听器设置了 `autoStartup = "false"`，只有显式执行 `listeners.start()` 才会接收消息。`--store` 跳过这一步，`--consume` 跳过发送。
-3. `send()` 在消息发出前调用 `setDeliveryMode(mode)`。对于本例中已路由到持久化队列、正在等待消费的 A，RabbitMQ 持久化后才发发布 ACK。B 也能取得发布 ACK，但重启时会被丢弃。现代 RabbitMQ 可能将非持久化消息写入磁盘，判断持久化应看恢复语义。
-4. 生产者沿用 [v1.3 的发布确认与退回](https://github.com/cumtlax/rabbitmq/tree/v1.3)。当前配置下要检查 `ack=true` 且 `returned=false`。超时意味着结果未知，示例停止实验，不自动重发。
-5. 重启后，消费者从 `getReceivedDeliveryMode()` 读取收到的模式。A 在重启前没有投递过，所以第一次收到时可以是 `redelivered=false`。处理完成后，`basicAck(tag, false)` 告诉 RabbitMQ 这次投递已完成，消息可以从队列移除。
+死信队列中的两条消息是 retry 和 invalid。
 
-默认启动只发送 A 和 B。消费者仍保留 `retry` 和 `invalid` 两个分支，可以在管理界面向 `demo.exchange` 使用路由键 `demo.message` 手动发布这两段文本，复习重新入队和拒绝。
+## 拓扑结构
 
-## 本地实测
+RabbitMqConfig 声明了两个交换机和两条队列。
 
-使用 JDK 21 和独立的 RabbitMQ 4.4.1 容器。发送后 Java 退出，两条消息都收到发布 ACK 且没有退回。重启后、Java 再次启动前，直接查询 Broker，队列与绑定仍存在。
+    demo.v15.exchange
+             |
+             | routingKey=demo.v15.message
+             v
+    demo.v15.queue
+             |
+             | x-dead-letter-exchange=demo.v15.dead.exchange
+             | x-dead-letter-routing-key=demo.v15.dead
+             v
+    demo.v15.dead.exchange
+             |
+             | routingKey=demo.v15.dead
+             v
+    demo.v15.dead.queue
 
-| 时点 | Ready | 持久化消息数 | Unacked |
-|---|---:|---:|---:|
-| 只发送后 | 2 | 1 | 0 |
-| Broker 重启后 | 1 | 1 | 0 |
-| 消费 A 并确认后 | 0 | 0 | 0 |
+主队列的关键配置是 QueueBuilder.durable(QUEUE) 加上两个 x-dead-letter 参数。这表示主队列中的消息满足死信条件后，RabbitMQ 会把它重新发布到死信交换机，死信交换机再根据死信路由键把它放进死信队列。
 
-无重启对照中 A、B 都收到并确认。随后再次重启，队列仍为空。这个实验验证了同一容器正常重启时的恢复行为，未模拟磁盘损坏或节点丢失。
+## 消费者代码流程
 
-进一步阅读 [RabbitMQ 队列与持久化](https://www.rabbitmq.com/docs/queues#durability) 和 [发布确认与消费确认](https://www.rabbitmq.com/docs/confirms)。
+RabbitMqDemo 的消费者使用 MANUAL 模式。代码明确决定每次投递的结果。
+
+ok 消息执行 basicAck，RabbitMQ 从主队列删除它。
+
+retry 第一次收到时，redelivered=false，代码执行 basicNack(tag, false, true)。第三个参数为 true，表示重新入队。RabbitMQ 再次投递时，redelivered 变为 true。
+
+retry 第二次收到时，代码执行 basicReject(tag, false)。这次不再重新入队。因为主队列配置了死信交换机，消息进入死信流程。
+
+    主队列
+        -> basicReject(requeue=false)
+        -> demo.v15.dead.exchange
+        -> demo.v15.dead.queue
+
+本示例用 redelivered 模拟一次重试。它只能表示消息曾经被重新投递，不能表示准确的重试次数。生产项目通常要记录尝试次数、失败原因和业务消息 ID，并设置最大重试次数。
+
+invalid 从第一次开始就无法处理，所以直接拒绝。由于 requeue=false，它不会回到主队列，而是进入死信队列。
+
+## 完整运行日志
+
+只发送后会看到三次发布确认。
+
+    [生产者] 发送 body=ok
+    [生产者] CONFIRM body=ok ack=true returned=false
+    [生产者] 发送 body=retry
+    [生产者] CONFIRM body=retry ack=true returned=false
+    [生产者] 发送 body=invalid
+    [生产者] CONFIRM body=invalid ack=true returned=false
+
+启动消费者后会看到：
+
+    [消费者] 收到 body=ok ... redelivered=false
+    [消费者] 处理成功 ok
+    [消费者] ACK 已发送确认 ok
+
+    [消费者] 收到 body=retry ... redelivered=false
+    [消费者] 第一次失败，重新入队
+
+    [消费者] 收到 body=retry ... redelivered=true
+    [消费者] 重试仍失败，REJECT，转入死信队列
+
+    [消费者] 收到 body=invalid ... redelivered=false
+    [消费者] 永久无效，REJECT，转入死信队列
+
+生产者发送 3 条消息，消费者收到 4 次。retry 被投递两次，最终进入死信队列。
+
+## 死信和重新入队的区别
+
+    basicNack(tag, false, true)
+        暂时失败
+        消息回到主队列
+        之后还会再次投递
+
+    basicReject(tag, false)
+        当前消费者拒绝消息
+        消息不回主队列
+        主队列的 DLX 配置将它转到死信队列
+
+死信队列不会自动修复消息。需要查看失败原因，修复问题后再决定是否重新发布。
+
+## 本版本的边界
+
+本版本为了保持代码简单，只用 redelivered 模拟一次重试。它没有加入延迟重试、重试计数表、死信消费者和自动恢复任务。
+
+真实项目还需要考虑：
+
+- 重试次数上限
+- 重试间隔和退避
+- 幂等消费
+- 死信告警
+- 死信重新发布
+- 业务消息 ID
+- 死信交换机不可用时的处理
+
+当前实验的目标是先看清这条链路：
+
+消息处理失败 -> NACK 重新入队 -> 再次投递 -> REJECT -> 死信交换机 -> 死信队列

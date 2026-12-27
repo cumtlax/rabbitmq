@@ -16,7 +16,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
-/** 同一个持久化队列，发送两条持久化标志不同的消息。 */
+/** 演示成功消费、有限重试和进入死信队列。 */
 @Component
 public class RabbitMqDemo implements ApplicationRunner {
 
@@ -46,24 +46,25 @@ public class RabbitMqDemo implements ApplicationRunner {
                     body, returned.getRoutingKey(), returned.getReplyCode(), returned.getReplyText());
         });
 
-        send("A", MessageDeliveryMode.PERSISTENT);
-        send("B", MessageDeliveryMode.NON_PERSISTENT);
+        send("ok");
+        send("retry");
+        send("invalid");
 
-        // --store 时不启动消费者，让两条消息都留在队列里，等待 RabbitMQ 重启。
+        // --store 时不启动消费者，让消息都留在主队列里，等待 --consume。
         if (args.containsOption("store")) {
-            System.out.println("只发送，不消费。请重启 RabbitMQ，再用 --consume 运行。");
+            System.out.println("只发送，不消费。请用 --consume 启动消费者。");
             return;
         }
         listeners.start();
     }
 
-    private void send(String body, MessageDeliveryMode mode) throws Exception {
+    private void send(String body) throws Exception {
         // 每次发送都创建一个新对象，让 Spring 把确认和可能的退回关联到这次发送。
         CorrelationData data = new CorrelationData();
-        System.out.printf("[生产者] 发送 body=%s deliveryMode=%s%n", body, mode);
+        System.out.printf("[生产者] 发送 body=%s%n", body);
         rabbit.convertAndSend(RabbitMqConfig.EXCHANGE, RabbitMqConfig.ROUTING_KEY, body, message -> {
-            // 转换成消息后、发给 RabbitMQ 前，显式设置这条消息的持久化标志。
-            message.getMessageProperties().setDeliveryMode(mode);
+            // 死信实验中的消息都持久化，重启后仍能继续处理。
+            message.getMessageProperties().setDeliveryMode(MessageDeliveryMode.PERSISTENT);
             return message;
         }, data);
 
@@ -92,20 +93,25 @@ public class RabbitMqDemo implements ApplicationRunner {
         System.out.printf("[消费者] 收到 body=%s deliveryMode=%s tag=%d redelivered=%s%n",
                 body, message.getMessageProperties().getReceivedDeliveryMode(), tag, redelivered);
 
-        if ("retry".equals(body) && !redelivered) {
-            // 仅模拟首次处理失败。redelivered 是重投标志，不能用来统计重试次数。
-            channel.basicNack(tag, false, true); // 只处理这一条，重新入队
-            System.out.println("[消费者] NACK 暂时失败，重新入队 " + body);
-            return; // 本次投递已回复，不能再对同一个 tag 发 ACK
-        }
-
-        if ("invalid".equals(body)) {
-            channel.basicReject(tag, false); // 不重新入队，本示例未配置死信交换机
-            System.out.println("[消费者] REJECT 无效消息，丢弃 " + body);
+        // retry 第一次失败后重试一次，第二次仍失败就进入死信队列。
+        if ("retry".equals(body)) {
+            if (!redelivered) {
+                channel.basicNack(tag, false, true);
+                System.out.println("[消费者] 第一次失败，重新入队");
+                return;
+            }
+            channel.basicReject(tag, false);
+            System.out.println("[消费者] 重试仍失败，REJECT，转入死信队列");
             return;
         }
 
-        // 即使是持久化消息，RabbitMQ 收到消费 ACK 后也会将它移出队列。
+        if ("invalid".equals(body)) {
+            channel.basicReject(tag, false);
+            System.out.println("[消费者] 永久无效，REJECT，转入死信队列");
+            return;
+        }
+
+        // ACK 后，消息从主队列删除。
         System.out.println("[消费者] 处理成功 " + body);
         channel.basicAck(tag, false);
         System.out.println("[消费者] ACK 已发送确认 " + body);
