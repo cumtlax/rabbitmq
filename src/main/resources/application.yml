@@ -11,4 +11,9 @@ spring:
     password: guest
     listener:
       simple:
-        acknowledge-mode: manual
+        # 一次只投递一条未确认消息，方便打断点观察 Unacked。
+        prefetch: 1
+
+logging:
+  level:
+    root: warn

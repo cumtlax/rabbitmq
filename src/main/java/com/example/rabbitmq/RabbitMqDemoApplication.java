@@ -2,10 +2,7 @@ package com.example.rabbitmq;
 
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
-import org.springframework.context.ConfigurableApplicationContext;
 
-import java.io.FileDescriptor;
-import java.io.FileOutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 
@@ -13,10 +10,8 @@ import java.nio.charset.StandardCharsets;
 public class RabbitMqDemoApplication {
 
     public static void main(String[] args) {
-        // 统一用 UTF-8 输出中文，避免在部分终端出现乱码。
-        System.setOut(new PrintStream(new FileOutputStream(FileDescriptor.out), true, StandardCharsets.UTF_8));
-        ConfigurableApplicationContext context = SpringApplication.run(RabbitMqDemoApplication.class, args);
-        // 示例完成后主动退出，否则监听器线程会继续等待新消息。
-        System.exit(SpringApplication.exit(context));
+        System.setOut(new PrintStream(System.out, true, StandardCharsets.UTF_8));
+        // 启动后持续监听队列，方便在管理界面再发消息做实验。
+        SpringApplication.run(RabbitMqDemoApplication.class, args);
     }
 }
