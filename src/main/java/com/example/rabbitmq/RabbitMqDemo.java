@@ -1,73 +1,102 @@
 package com.example.rabbitmq;
 
-import org.springframework.amqp.core.Exchange;
-import org.springframework.amqp.core.Queue;
+import com.baomidou.mybatisplus.core.toolkit.Wrappers;
+import com.rabbitmq.client.Channel;
+import org.springframework.amqp.core.Message;
+import org.springframework.amqp.core.MessageDeliveryMode;
+import org.springframework.amqp.rabbit.annotation.RabbitListener;
+import org.springframework.amqp.rabbit.connection.CorrelationData;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
-import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
-import java.util.ArrayList;
-import java.util.List;
+import java.io.IOException;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
-/** 给四种交换机分别发同样的四条事件，逐个读取队列，观察实际路由结果。 */
 @Component
 public class RabbitMqDemo implements ApplicationRunner {
+    @Autowired private NoteService service;
+    @Autowired private OutboxTaskMapper tasks;
+    @Autowired private RabbitTemplate rabbit;
+    @Autowired private ApplicationArguments options;
 
-    @Autowired
-    private RabbitTemplate rabbit;
-
-    @Autowired
-    private RabbitMqConfig config;
+    // 只对本次新建的笔记模拟两次故障。恢复旧任务时直接按正常路径发送。
+    private final String noteId = UUID.randomUUID().toString();
+    private int attempt;
 
     @Override
     public void run(ApplicationArguments args) {
-        publishEvents(config.direct);
-        show("Feed（发布或更新）", config.feed);
-        show("通知（仅发布）", config.notification);
-
-        publishEvents(config.fanout);
-        show("审计（全部）", config.audit);
-        show("统计（全部）", config.statistics);
-
-        publishEvents(config.topic);
-        show("搜索（note.*）", config.search);
-        show("历史（note.#）", config.history);
-
-        publishEvents(config.headers);
-        show("推荐（旅行且公开）", config.recommend);
-        show("候选（旅行或公开）", config.candidates);
-    }
-
-    private void publishEvents(Exchange exchange) {
-        System.out.println("\n=== " + exchange.getName() + " ===");
-        // 本组共用一个通道，等四次发布都被确认后再读取，避免过早得到空队列。
-        rabbit.invoke(ops -> {
-            send(exchange, "A 发布旅行笔记", "note.published", "travel", "public");
-            send(exchange, "B 更新美食笔记", "note.updated", "food", "public");
-            send(exchange, "C 私密旅行笔记审核通过", "note.review.passed", "travel", "private");
-            send(exchange, "D 关注用户", "user.followed", "other", "private");
-            ops.waitForConfirmsOrDie(5000);
-            return null;
-        });
-    }
-
-    private void send(Exchange exchange, String body, String key, String category, String visibility) {
-        rabbit.convertAndSend(exchange.getName(), key, body, message -> {
-            message.getMessageProperties().setHeader("category", category);
-            message.getMessageProperties().setHeader("visibility", visibility);
-            return message;
-        });
-    }
-
-    private void show(String label, Queue queue) {
-        // 直接从 RabbitMQ 逐条取出，匹配规则全部由交换机执行。
-        List<Object> received = new ArrayList<>();
-        Object body;
-        while ((body = rabbit.receiveAndConvert(queue.getName())) != null) {
-            received.add(body);
+        rabbit.setReturnsCallback(msg -> System.out.println("[退回] " + msg.getRoutingKey()
+                + " " + msg.getReplyText()));
+        if (args.containsOption("resume")) {
+            System.out.println("仅恢复待发送任务，不创建新笔记");
+            return;
         }
-        System.out.println(label + " 收到 " + received.size() + " 条 " + received);
+        service.publish(noteId, "新疆旅游攻略", args.containsOption("rollback"));
+        System.out.println("[事务提交] 笔记和 PENDING 任务已保存 " + noteId);
+    }
+
+    // 每轮结束 3 秒后再扫描。发送时不占用数据库事务。
+    @Scheduled(initialDelay = 3000, fixedDelay = 3000)
+    public void dispatch() {
+        if (options.containsOption("pause")) return;
+        for (OutboxTask task : tasks.selectList(Wrappers.<OutboxTask>query().eq("status", "PENDING"))) {
+            try {
+                publish(task);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                return;
+            } catch (Exception ex) {
+                System.out.println("[保留 PENDING] " + task.id + " " + ex);
+            }
+        }
+    }
+
+    private void publish(OutboxTask task) throws Exception {
+        int round = noteId.equals(task.id) ? ++attempt : 0;
+        String key = round == 1 ? "wrong.key" : RabbitMqConfig.KEY;
+        CorrelationData data = new CorrelationData();
+        // 每次发布有新的确认对象，重试时沿用同一个业务 ID。
+        rabbit.convertAndSend(RabbitMqConfig.EXCHANGE, key, task.id, message -> {
+            message.getMessageProperties().setMessageId(task.id);
+            message.getMessageProperties().setDeliveryMode(MessageDeliveryMode.PERSISTENT);
+            return message;
+        }, data);
+
+        var confirm = data.getFuture().get(5, TimeUnit.SECONDS);
+        if (!confirm.isAck() || data.getReturned() != null) {
+            System.out.println("[保留 PENDING] 发布未确认或消息被退回 " + task.id);
+            return;
+        }
+        if (round == 2) {
+            System.out.println("[模拟中断] 已入队，未更新 SENT，下轮会重复发送 " + task.id);
+            return;
+        }
+        tasks.updateById(new OutboxTask(task.id, "SENT"));
+        System.out.println("[SENT] 发布成功 " + task.id);
+    }
+
+    @RabbitListener(queues = RabbitMqConfig.QUEUE, ackMode = "MANUAL")
+    public void consume(String id, Message message, Channel channel) throws IOException {
+        long tag = message.getMessageProperties().getDeliveryTag();
+        try {
+            // Spring 代理正常返回时，通知写入事务已经提交。
+            service.notifyFollower(id);
+            System.out.println("[通知] 新增一条通知 " + id);
+        } catch (DuplicateKeyException duplicate) {
+            // 唯一写入是插入通知，主键冲突说明此前已成功，当前投递仍要 ACK。
+            System.out.println("[幂等] 通知已存在，跳过重复写入 " + id);
+        } catch (RuntimeException ex) {
+            channel.basicReject(tag, false);
+            System.out.println("[死信] 通知未生成，需排查 " + ex);
+            return;
+        }
+        channel.basicAck(tag, false);
+        System.out.println("[消费 ACK] " + id);
     }
 }

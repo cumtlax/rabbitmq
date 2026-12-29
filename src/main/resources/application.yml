@@ -9,11 +9,25 @@ spring:
     port: 5673
     username: guest
     password: guest
-    # 每组发送后在同一通道上等待发布确认。
-    publisher-confirm-type: simple
+    publisher-confirm-type: correlated
+    publisher-returns: true
     template:
-      # 本实验允许部分事件没有匹配队列。
-      mandatory: false
+      mandatory: true
+    listener:
+      simple:
+        prefetch: 1
+  # 进程重启后仍能扫描未发送的任务。请从同一个项目目录运行。
+  datasource:
+    url: jdbc:h2:file:./data/notes
+    username: sa
+    password:
+  sql:
+    init:
+      mode: always
+
+mybatis-plus:
+  global-config:
+    banner: false
 
 logging:
   level:
