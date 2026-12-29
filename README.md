@@ -1,45 +1,51 @@
-# RabbitMQ v1.8 · 多消费者、竞争消费与 Prefetch
+# RabbitMQ v1.9 · 同一组事件，四种交换机怎么分发？
 
-博主发布笔记 8888，系统把 100 万粉丝分成 10 批，每批 10 万人。生产者发送 10 条批次消息。两个消费者监听同一条队列，快消费者每批耗时 200 ms，慢消费者每批耗时 800 ms。示例通过休眠模拟写入 Feed 收件箱，不需要 Redis。
+博主发布旅行笔记，Feed 和通知服务都要收到。博主只是更新笔记时，Feed 需要更新，粉丝无需再次收到发布通知。如何让交换机做出这个选择？
 
-## 在 IDEA 对比两次运行
+## 运行
 
-1. 在项目目录执行 `docker compose up -d`，等 RabbitMQ 启动。
-2. 使用 JDK 21 运行 `RabbitMqDemoApplication`，清空程序实参。默认 prefetch 为 1，记录最后一行分工和耗时。
-3. 将程序实参设为 `--spring.rabbitmq.listener.simple.prefetch=10` 再运行一次。观察快消费者完成最后一批后，慢消费者还剩多少批。
-
-也可以使用 Maven 打包后在终端运行。
+在项目目录执行 `docker compose up -d`。等待 RabbitMQ 就绪，在 IDEA 使用 JDK 21 运行 `RabbitMqDemoApplication`，无需参数。也可用 Maven 打包运行。
 
 ```powershell
 mvn -q package
-java -jar target/rabbitmq-demo-1.8.jar
-java -jar target/rabbitmq-demo-1.8.jar --spring.rabbitmq.listener.simple.prefetch=10
+java -jar target/rabbitmq-demo-1.9.jar
 ```
 
-## 两个消费者如何分工
+[生产者](src/main/java/com/example/rabbitmq/RabbitMqDemo.java) 向四个交换机分别发布下面四条模拟事件，共发布 16 次。每个交换机绑定两条独立的临时队列。输出按队列分组，来自 RabbitMQ 的实际接收结果。
 
-[配置类](src/main/java/com/example/rabbitmq/RabbitMqConfig.java) 每次启动创建一条名称以 demo.v18.feed. 开头的临时队列。[示例代码](src/main/java/com/example/rabbitmq/RabbitMqDemo.java) 中的 fastWorker 和 slowWorker 都引用 feedQueue.name，所以竞争同一条队列中的消息。
+| 事件 | 路由键 | category | visibility |
+|---|---|---|---|
+| A 发布旅行笔记 | note.published | travel | public |
+| B 更新美食笔记 | note.updated | food | public |
+| C 私密旅行笔记审核通过 | note.review.passed | travel | private |
+| D 关注用户 | user.followed | other | private |
 
-1. run() 等两个消费者都完成订阅，再通过默认交换机按队列名发送 10 条消息。
-2. RabbitMQ 每次把一条消息交给一个可接收消息的消费者。并行处理时，完成顺序可以不同于发送顺序。
-3. distribute() 模拟处理一批粉丝，再通过当前通道手动 ACK。每发出一次 ACK，消费者就可以腾出一个未确认消息名额。
-4. 主线程等 10 次处理完成，输出统计并关闭连接。临时队列随之删除。程序运行时可在[管理界面](http://localhost:15673)观察 Consumers、Ready 和 Unacked。
+## 先预测，再对照控制台
 
-## 为什么调大 Prefetch 反而可能变慢
+| 交换机 | 队列用途 | 绑定规则 | 实测收到 |
+|---|---|---|---|
+| Direct | Feed | note.published 或 note.updated | A、B |
+| Direct | 通知 | note.published | A |
+| Fanout | 审计 | 全部广播 | A、B、C、D |
+| Fanout | 统计 | 全部广播 | A、B、C、D |
+| Topic | 搜索 | note.* | A、B |
+| Topic | 历史 | note.# | A、B、C |
+| Headers | 推荐 | travel 和 public 都满足 | A |
+| Headers | 候选 | travel 或 public 至少满足一个 | A、B、C |
 
-[application.yml](src/main/resources/application.yml) 的 prefetch 控制每个消费者最多能持有多少条未确认消息。两个监听方法各有一个消费线程。调大预取值并不会创建更多处理线程。
+1. **Direct** 按路由键精确匹配。A 在这个交换机只发布一次，两个绑定都匹配，两条队列各有一份。B 只进入 Feed。
+2. **Fanout** 忽略路由键，D 也会进入审计、统计两条队列。
+3. **Topic** 按点号分段。星号匹配恰好一段，井号匹配零段或多段。C 在 note 后有 review 和 passed 两段，所以只有历史队列匹配。
+4. **Headers** 比较消息头。C 满足 travel，未满足 public，所以只进入候选。这里仅展示路由，进入候选队列不代表有权公开展示私密内容。
 
-| 本地一次实测 | 快消费者 | 慢消费者 | 从开始发送到最后一次处理完成 |
-|---|---:|---:|---:|
-| prefetch=1 | 8 批 | 2 批 | 1730 ms |
-| prefetch=10 | 5 批 | 5 批 | 4057 ms |
+## 对照代码
 
-预取为 1 时，慢消费者处理第一批的 800 ms 内，快消费者可以多次完成处理并取得新任务。预取为 10 时，慢消费者可能提前收到 5 批，依次处理约需 4 秒。快消费者无法直接拿走已经投递给慢消费者的任务，所以即使 Ready 为 0，仍可能有未完成的工作。
+先读 [RabbitMqConfig.routes()](src/main/java/com/example/rabbitmq/RabbitMqConfig.java)，看八条队列各自绑定了什么。再读 RabbitMqDemo 的 publishEvents()、send() 和 show()，跟踪一组消息从发布到读取的过程。
 
-这里的分配比例和耗时受调度影响。网络延迟较高、处理速度接近时，适当增大预取也可能提高吞吐量。可以尝试把两个消费者都改成 200 ms，再做对比。
+程序等每组发布确认完成后，主动读取两条队列，读完自动退出。实验允许无匹配消息被丢弃，mandatory 设为 false。发布 ACK 本身不能证明进入队列。想在[管理页面](http://localhost:15673)查看绑定，可在 show() 中打断点。程序退出后临时队列会自动删除。
 
-## 实验范围
+[v1.8](https://github.com/cumtlax/rabbitmq/tree/v1.8) 中两个消费者竞争同一条队列，每次投递分给其中一个。本节的不同服务各有一条队列，同一条消息可以同时匹配多条队列。
 
-为方便直接比较，这一版每次启动都在同一进程内完成发送和消费，不使用 --store 或 --consume。不要启动两个实例模拟同一队列的竞争，每个实例会创建自己的队列。统计按完成次数计算，异常重投时可能重复计数。真实分发需要按笔记及批次保证幂等。
+## 动手练习
 
-之前的实验可从 [v1.6 幂等消费](https://github.com/cumtlax/rabbitmq/tree/v1.6) 和 [v1.7 TTL 延迟评估](https://github.com/cumtlax/rabbitmq/tree/v1.7) 查看。
+只把 C 的 visibility 从 private 改为 public。预测哪些结果会变化，再运行。推荐队列会新增 C，候选队列仍然只有一份 C，其他三组结果保持一致。

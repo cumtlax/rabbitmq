@@ -11,7 +11,7 @@ public class RabbitMqDemoApplication {
 
     public static void main(String[] args) {
         System.setOut(new PrintStream(System.out, true, StandardCharsets.UTF_8));
-        // ApplicationRunner 等到所有批次处理完才返回，随后关闭监听器和连接。
+        // 打印完四组路由结果后关闭连接，临时队列随之删除。
         SpringApplication.run(RabbitMqDemoApplication.class, args).close();
     }
 }

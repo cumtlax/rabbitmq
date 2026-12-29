@@ -9,10 +9,11 @@ spring:
     port: 5673
     username: guest
     password: guest
-    listener:
-      simple:
-        # 每个消费者最多持有多少条未确认消息。改成 10 再比较任务分配。
-        prefetch: 1
+    # 每组发送后在同一通道上等待发布确认。
+    publisher-confirm-type: simple
+    template:
+      # 本实验允许部分事件没有匹配队列。
+      mandatory: false
 
 logging:
   level:
