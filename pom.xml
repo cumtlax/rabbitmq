@@ -2,9 +2,9 @@
 <project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
   <modelVersion>4.0.0</modelVersion>
   <parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId><version>4.0.9</version><relativePath/></parent>
-  <groupId>com.example</groupId><artifactId>rabbitmq-demo</artifactId><version>1.7</version>
+  <groupId>com.example</groupId><artifactId>rabbitmq-demo</artifactId><version>1.8</version>
   <name>rabbitmq-demo</name>
-  <description>RabbitMQ TTL 与延迟消息：笔记热度评估</description>
+  <description>RabbitMQ 多消费者竞争与 Prefetch 对照实验</description>
   <properties>
     <java.version>21</java.version>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>

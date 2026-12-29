@@ -9,15 +9,9 @@ spring:
     port: 5673
     username: guest
     password: guest
-    # 生产者按每次发送关联发布确认，接收无法路由的消息。
-    publisher-confirm-type: correlated
-    publisher-returns: true
-    template:
-      # 交换机找不到任何匹配的队列时，要求 RabbitMQ 把消息退给生产者。
-      mandatory: true
     listener:
       simple:
-        # 一次只投递一条未确认消息，方便打断点观察 Unacked。
+        # 每个消费者最多持有多少条未确认消息。改成 10 再比较任务分配。
         prefetch: 1
 
 logging:

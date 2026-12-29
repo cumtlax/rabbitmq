@@ -1,66 +1,45 @@
-# RabbitMQ v1.7 · TTL 与延迟消息
+# RabbitMQ v1.8 · 多消费者、竞争消费与 Prefetch
 
-张三发布笔记 8888。平台希望 30 分钟后查看它的热度，决定是否扩大推荐。本实验把等待时间缩短到 **5 秒**，用固定的 120 个赞模拟查询结果。为复习幂等消费，同一个评估任务会发布两次。
+博主发布笔记 8888，系统把 100 万粉丝分成 10 批，每批 10 万人。生产者发送 10 条批次消息。两个消费者监听同一条队列，快消费者每批耗时 200 ms，慢消费者每批耗时 800 ms。示例通过休眠模拟写入 Feed 收件箱，不需要 Redis。
 
-## 直接运行
+## 在 IDEA 对比两次运行
 
-在项目目录执行 `docker compose up -d`，等待 RabbitMQ 就绪。用 JDK 21 在 IDEA 运行 `RabbitMqDemoApplication`，清空程序实参。也可以使用 Maven 打包运行。
+1. 在项目目录执行 `docker compose up -d`，等 RabbitMQ 启动。
+2. 使用 JDK 21 运行 `RabbitMqDemoApplication`，清空程序实参。默认 prefetch 为 1，记录最后一行分工和耗时。
+3. 将程序实参设为 `--spring.rabbitmq.listener.simple.prefetch=10` 再运行一次。观察快消费者完成最后一批后，慢消费者还剩多少批。
+
+也可以使用 Maven 打包后在终端运行。
 
 ```powershell
 mvn -q package
-java -jar target/rabbitmq-demo-1.7.jar
+java -jar target/rabbitmq-demo-1.8.jar
+java -jar target/rabbitmq-demo-1.8.jar --spring.rabbitmq.listener.simple.prefetch=10
 ```
 
-先看到两次发布确认。约 5 秒后，两条消息的原因均为 `expired`。第一条触发热度评估，第二条被识别为重复任务。程序保持监听，观察完点停止或按 Ctrl+C。
+## 两个消费者如何分工
 
-## 消息经过哪里
+[配置类](src/main/java/com/example/rabbitmq/RabbitMqConfig.java) 每次启动创建一条名称以 demo.v18.feed. 开头的临时队列。[示例代码](src/main/java/com/example/rabbitmq/RabbitMqDemo.java) 中的 fastWorker 和 slowWorker 都引用 feedQueue.name，所以竞争同一条队列中的消息。
 
-```text
-生产者发布笔记 8888
-  ↓ note.published
-demo.v17.delay.exchange
-  ↓
-demo.v17.delay.queue        没有消费者，每条消息入队后等待 5000 毫秒
-  ↓ 过期后由 RabbitMQ 重新发布，使用 note.evaluate
-demo.v17.evaluate.exchange
-  ↓
-demo.v17.evaluate.queue     消费者只监听这里
-  ↓
-按任务 ID 去重 → 模拟热度评估 → 手动 ACK
-```
+1. run() 等两个消费者都完成订阅，再通过默认交换机按队列名发送 10 条消息。
+2. RabbitMQ 每次把一条消息交给一个可接收消息的消费者。并行处理时，完成顺序可以不同于发送顺序。
+3. distribute() 模拟处理一批粉丝，再通过当前通道手动 ACK。每发出一次 ACK，消费者就可以腾出一个未确认消息名额。
+4. 主线程等 10 次处理完成，输出统计并关闭连接。临时队列随之删除。程序运行时可在[管理界面](http://localhost:15673)观察 Consumers、Ready 和 Unacked。
 
-[配置类](src/main/java/com/example/rabbitmq/RabbitMqConfig.java) 在等待队列上设置三个参数。
+## 为什么调大 Prefetch 反而可能变慢
 
-| 参数 | 作用 |
-|---|---|
-| x-message-ttl | 队列里每条消息的有效期，单位为毫秒。队列本身不会在 5 秒后消失 |
-| x-dead-letter-exchange | 指定过期消息的目标交换机 |
-| x-dead-letter-routing-key | 指定转发时的路由键，匹配评估队列的绑定 |
+[application.yml](src/main/resources/application.yml) 的 prefetch 控制每个消费者最多能持有多少条未确认消息。两个监听方法各有一个消费线程。调大预取值并不会创建更多处理线程。
 
-[收发代码](src/main/java/com/example/rabbitmq/RabbitMqDemo.java) 在 run() 生成任务 ID，send() 写入消息 ID 和发送时间，consume() 读取 RabbitMQ 添加的 x-first-death-reason。v1.5 中的拒绝和本次的过期都能触发死信转发。本次的过期代表可以开始评估。
+| 本地一次实测 | 快消费者 | 慢消费者 | 从开始发送到最后一次处理完成 |
+|---|---:|---:|---:|
+| prefetch=1 | 8 批 | 2 批 | 1730 ms |
+| prefetch=10 | 5 批 | 5 批 | 4057 ms |
 
-## 分步观察
+预取为 1 时，慢消费者处理第一批的 800 ms 内，快消费者可以多次完成处理并取得新任务。预取为 10 时，慢消费者可能提前收到 5 批，依次处理约需 4 秒。快消费者无法直接拿走已经投递给慢消费者的任务，所以即使 Ready 为 0，仍可能有未完成的工作。
 
-先停止其他 v1.7 实例。从空队列开始，在 IDEA 程序实参中填入 `--store` 运行一次。Java 进程发送完就退出。打开[管理界面](http://localhost:15673)，查看两条队列的 Ready 数量。也可以在终端查询。
+这里的分配比例和耗时受调度影响。网络延迟较高、处理速度接近时，适当增大预取也可能提高吞吐量。可以尝试把两个消费者都改成 200 ms，再做对比。
 
-```powershell
-docker compose exec rabbitmq rabbitmqctl list_queues name messages_ready messages_unacknowledged consumers
-```
+## 实验范围
 
-| 时点 | delay.queue | evaluate.queue |
-|---|---:|---:|
-| 刚发送完 | 2 | 0 |
-| 两条消息都过期，Java 仍未启动 | 0 | 2 |
-| 换成 --consume 运行，消费确认完成 | 0 | 0 |
+为方便直接比较，这一版每次启动都在同一进程内完成发送和消费，不使用 --store 或 --consume。不要启动两个实例模拟同一队列的竞争，每个实例会创建自己的队列。统计按完成次数计算，异常重投时可能重复计数。真实分发需要按笔记及批次保证幂等。
 
-日志耗时包含消息传输、排队以及等待消费者上线的时间。若等一分钟才启动消费者，耗时就可能超过一分钟。发布确认只覆盖首次发布，不能证明后续死信转发和评估已成功。
-
-## 动手练习
-
-把模拟点赞数改为 80，重新运行，观察推荐结果和去重次数。再思考把监听器改到等待队列后，为什么消息可能在过期前就被取走。
-
-每轮运行生成新的任务 ID，两次发布沿用同一 ID。去重记录仅在当前 Java 进程内有效。示例没有接入真实的笔记数据库或推荐服务。
-
-## 课程进度
-
-[基础收发](https://github.com/cumtlax/rabbitmq/tree/v1.1) → [消费确认](https://github.com/cumtlax/rabbitmq/tree/v1.2) → [发布确认](https://github.com/cumtlax/rabbitmq/tree/v1.3) → [持久化](https://github.com/cumtlax/rabbitmq/tree/v1.4) → [死信与重试](https://github.com/cumtlax/rabbitmq/tree/v1.5) → [幂等消费](https://github.com/cumtlax/rabbitmq/tree/v1.6) → **v1.7 延迟评估**。下一节用粉丝 Feed 分发学习多消费者和 Prefetch。
+之前的实验可从 [v1.6 幂等消费](https://github.com/cumtlax/rabbitmq/tree/v1.6) 和 [v1.7 TTL 延迟评估](https://github.com/cumtlax/rabbitmq/tree/v1.7) 查看。
